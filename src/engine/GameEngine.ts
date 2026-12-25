@@ -1,4 +1,9 @@
 import * as THREE from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
+import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
+import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import {
   BUS_ROUTES,
   BUSINESS_TEMPLATES,
@@ -107,6 +112,9 @@ export class GameEngine {
   ) => void;
 
   private renderer!: THREE.WebGLRenderer;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
   private textures!: CityTextures;
@@ -114,6 +122,10 @@ export class GameEngine {
   private sunLight!: THREE.DirectionalLight;
   private hemiLight!: THREE.HemisphereLight;
   private ambientLight!: THREE.AmbientLight;
+  private outdoorFog!: THREE.FogExp2;
+  private skyDome!: THREE.Mesh;
+  private sunOrb!: THREE.Mesh;
+  private streetLampMat!: THREE.MeshStandardMaterial;
   private skyscraperMaterials: THREE.MeshStandardMaterial[] = [];
   private teleBeacon!: THREE.Mesh;
   private flyingPlane!: THREE.Group;
@@ -257,9 +269,10 @@ export class GameEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color("#7dd3fc");
-    this.scene.fog = new THREE.FogExp2("#7dd3fc", 0.0014);
+    this.outdoorFog = new THREE.FogExp2("#7dd3fc", 0.00115);
+    this.scene.fog = this.outdoorFog;
 
-    this.camera = new THREE.PerspectiveCamera(60, w / h, 0.25, 1300);
+    this.camera = new THREE.PerspectiveCamera(60, w / h, 0.25, 1900);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -269,28 +282,79 @@ export class GameEngine {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.1;
-    this.applyGraphicsQuality(this.graphics);
+    this.renderer.toneMappingExposure = 1.08;
 
     this.container.appendChild(this.renderer.domElement);
 
-    const maxAniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    // Physical IBL reflections (cars, skyscrapers, interior mirrors/chrome)
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.envRenderTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    this.scene.environment = this.envRenderTarget.texture;
+    this.scene.environmentIntensity = 0.72;
+    pmrem.dispose();
+
+    // Post-processing Composer with Bloom & MSAA
+    const renderTarget = new THREE.WebGLRenderTarget(w, h, {
+      type: THREE.HalfFloatType,
+      samples: 4,
+    });
+    this.composer = new EffectComposer(this.renderer, renderTarget);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.28, 0.55, 0.88);
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(new OutputPass());
+
+    this.applyGraphicsQuality(this.graphics);
+
+    const maxAniso = Math.min(16, this.renderer.capabilities.getMaxAnisotropy());
     this.textures = createCityTextures(maxAniso);
 
+    // Atmospheric Gradient Sky Dome + Sun/Moon Orb
+    const skyGeo = new THREE.SphereGeometry(1200, 32, 20);
+    const posAttr = skyGeo.attributes.position;
+    const colors: number[] = [];
+    const topCol = new THREE.Color("#0284c7");
+    const horizonCol = new THREE.Color("#bae6fd");
+    for (let i = 0; i < posAttr.count; i += 1) {
+      const yNorm = Math.max(0, Math.min(1, posAttr.getY(i) / 900));
+      const c = horizonCol.clone().lerp(topCol, Math.pow(yNorm, 0.65));
+      colors.push(c.r, c.g, c.b);
+    }
+    skyGeo.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+    this.skyDome = new THREE.Mesh(
+      skyGeo,
+      new THREE.MeshBasicMaterial({
+        vertexColors: true,
+        side: THREE.BackSide,
+        fog: false,
+        depthWrite: false,
+      }),
+    );
+    this.scene.add(this.skyDome);
+
+    this.sunOrb = new THREE.Mesh(
+      new THREE.SphereGeometry(28, 20, 20),
+      new THREE.MeshBasicMaterial({ color: "#fef9c3", fog: false }),
+    );
+    this.sunOrb.position.set(420, 560, -320);
+    this.scene.add(this.sunOrb);
+
     // Lighting
-    this.ambientLight = new THREE.AmbientLight("#ffffff", 0.45);
+    this.ambientLight = new THREE.AmbientLight("#ffffff", 0.42);
     this.scene.add(this.ambientLight);
 
-    this.hemiLight = new THREE.HemisphereLight("#bae6fd", "#1e293b", 0.65);
+    this.hemiLight = new THREE.HemisphereLight("#bae6fd", "#1e293b", 0.72);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight("#fffbeb", 1.85);
+    this.sunLight = new THREE.DirectionalLight("#fffbeb", 1.9);
     this.sunLight.position.set(160, 240, 120);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.02;
     this.sunLight.shadow.camera.near = 20;
-    this.sunLight.shadow.camera.far = 700;
-    const d = 170;
+    this.sunLight.shadow.camera.far = 650;
+    const d = 150;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -308,32 +372,53 @@ export class GameEngine {
   private applyGraphicsQuality(mode: GraphicsMode) {
     if (!this.renderer) return;
     const dpr = window.devicePixelRatio || 1;
-    this.renderer.setPixelRatio(
-      mode === "ultra4k" ? Math.min(dpr * 1.25, 2.5) : Math.min(dpr, 1.4),
-    );
+    const targetRatio = mode === "ultra4k" ? Math.min(dpr * 1.25, 2.5) : Math.min(dpr, 1.4);
+    this.renderer.setPixelRatio(targetRatio);
     this.renderer.shadowMap.enabled = true;
+    if (this.composer) {
+      this.composer.setPixelRatio(targetRatio);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.enabled = mode === "ultra4k";
+    }
   }
 
   private buildWorld() {
     // 1. Ground & Sidewalk Grid
     const grass = new THREE.Mesh(
       new THREE.PlaneGeometry(WORLD_HALF_SIZE * 2 + 240, WORLD_HALF_SIZE * 2 + 240),
-      new THREE.MeshStandardMaterial({ map: this.textures.grass, roughness: 0.95 }),
+      new THREE.MeshStandardMaterial({ map: this.textures.grass, roughness: 0.92 }),
     );
     grass.rotation.x = -Math.PI / 2;
     grass.receiveShadow = true;
     this.scene.add(grass);
 
-    // Asphalt Avenues every ROAD_STEP
+    // Asphalt Avenues every ROAD_STEP with bump map sheen
     const roadMat = new THREE.MeshStandardMaterial({
       map: this.textures.asphalt,
-      roughness: 0.85,
+      bumpMap: this.textures.asphaltBump,
+      bumpScale: 0.04,
+      roughness: 0.72,
+      metalness: 0.08,
     });
     const roadWidth = 22;
     const totalLen = WORLD_HALF_SIZE * 2;
     const coords = [-560, -420, -280, -140, 0, 140, 280, 420, 560];
 
     const lineMat = new THREE.MeshBasicMaterial({ color: "#f8fafc" });
+    this.streetLampMat = new THREE.MeshStandardMaterial({
+      color: "#fef3c7",
+      emissive: "#fde68a",
+      emissiveIntensity: 0.4,
+    });
+    const lampPoleMat = new THREE.MeshStandardMaterial({
+      color: "#334155",
+      metalness: 0.75,
+      roughness: 0.3,
+    });
+    const lampPoleGeo = new THREE.CylinderGeometry(0.14, 0.2, 7.2, 8);
+    const lampHeadGeo = new THREE.BoxGeometry(1.1, 0.25, 0.45);
+    const zebraGeo = new THREE.PlaneGeometry(0.95, 3.6);
 
     coords.forEach((pos) => {
       const roadH = new THREE.Mesh(new THREE.PlaneGeometry(totalLen, roadWidth), roadMat);
@@ -359,6 +444,26 @@ export class GameEngine {
         dashV.rotation.x = -Math.PI / 2;
         dashV.position.set(pos, 0.065, d);
         this.scene.add(dashV);
+      }
+
+      // Streetlights & crosswalks at major avenues
+      if (Math.abs(pos) <= 420) {
+        [-420, -280, -140, 0, 140, 280, 420].forEach((cx) => {
+          const pole = new THREE.Mesh(lampPoleGeo, lampPoleMat);
+          pole.position.set(cx + 12.2, 3.6, pos + 12.2);
+          this.scene.add(pole);
+
+          const head = new THREE.Mesh(lampHeadGeo, this.streetLampMat);
+          head.position.set(cx + 11.2, 7.2, pos + 12.2);
+          this.scene.add(head);
+
+          for (let s = -8; s <= 8; s += 2.5) {
+            const zStripe = new THREE.Mesh(zebraGeo, lineMat);
+            zStripe.rotation.x = -Math.PI / 2;
+            zStripe.position.set(cx + s, 0.07, pos + 12.8);
+            this.scene.add(zStripe);
+          }
+        });
       }
     });
 
@@ -466,13 +571,18 @@ export class GameEngine {
     this.populateCityBlocks();
 
     // 7. Apartment Interior (Isolated at 5000, 0, 5000)
-    const interior = buildApartmentInterior();
+    const interior = buildApartmentInterior(this.textures);
     interior.position.copy(INTERIOR_ORIGIN);
     this.scene.add(interior);
 
     // 8. Friends NPCs
     FRIENDS_DATA.forEach((f) => {
-      const rig = buildCharacterMesh(f.shirtColor, "#1e293b");
+      const rig = buildCharacterMesh(
+        f.shirtColor,
+        "#1e293b",
+        f.id === "sardor" ? "#0f172a" : undefined,
+        this.textures.doppiPattern,
+      );
       rig.root.position.set(f.x, 0, f.z);
       this.scene.add(rig.root);
 
@@ -529,7 +639,12 @@ export class GameEngine {
     }
 
     // 10. Player Character
-    this.playerRig = buildCharacterMesh("#3390ec", "#1e293b");
+    this.playerRig = buildCharacterMesh(
+      "#3390ec",
+      "#1e293b",
+      undefined,
+      this.textures.doppiPattern,
+    );
     this.playerRig.root.position.copy(this.playerPos);
     this.scene.add(this.playerRig.root);
   }
@@ -672,17 +787,26 @@ export class GameEngine {
   public rebuildPlayerOutfit() {
     const outfit = OUTFITS.find((o) => o.id === this.activeOutfitId) ?? OUTFITS[0];
     if (!this.playerRig) return;
-    (this.playerRig.shirtMesh.material as THREE.MeshStandardMaterial).color.set(
-      outfit.shirtColor,
-    );
-    (this.playerRig.pantsMesh.material as THREE.MeshStandardMaterial).color.set(
-      outfit.pantsColor,
-    );
+    [
+      this.playerRig.shirtMesh,
+      this.playerRig.leftSleeveMesh,
+      this.playerRig.rightSleeveMesh,
+    ].forEach((m) => {
+      (m.material as THREE.MeshStandardMaterial).color.set(outfit.shirtColor);
+    });
+    [
+      this.playerRig.pantsMesh,
+      this.playerRig.leftPantMesh,
+      this.playerRig.rightPantMesh,
+    ].forEach((m) => {
+      (m.material as THREE.MeshStandardMaterial).color.set(outfit.pantsColor);
+    });
     this.playerRig.hatMesh.visible = Boolean(outfit.hatColor);
     if (outfit.hatColor) {
-      (this.playerRig.hatMesh.material as THREE.MeshStandardMaterial).color.set(
-        outfit.hatColor,
-      );
+      const hatMat = this.playerRig.hatMesh.material as THREE.MeshStandardMaterial;
+      hatMat.color.set(outfit.hatColor);
+      hatMat.map = outfit.id === "milliy" && this.textures ? this.textures.doppiPattern : null;
+      hatMat.needsUpdate = true;
     }
   }
 
@@ -827,6 +951,12 @@ export class GameEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.composer) {
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.setSize(w, h);
+    }
   };
 
   public setTouchInput(x: number, y: number, sprint: boolean) {
@@ -913,8 +1043,10 @@ export class GameEngine {
     gameAudio.playElevatorChime();
     if (floor === 7) {
       this.sceneLocation = "apartment";
-      this.interiorPos.set(INTERIOR_ORIGIN.x + 8.5, 0, INTERIOR_ORIGIN.z + 6.5);
-      this.interiorYaw = Math.PI;
+      this.interiorPos.set(INTERIOR_ORIGIN.x + 6.8, 0, INTERIOR_ORIGIN.z + 5.2);
+      this.interiorYaw = Math.PI * 0.85;
+      this.camYaw = 0.65;
+      this.camPitch = 0.24;
     } else {
       this.sceneLocation = "outside";
       this.playerPos.set(-280, 0, 224);
@@ -1373,7 +1505,11 @@ export class GameEngine {
     this.updateBusinessIncome(dt);
     this.updateCamera();
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.graphics === "ultra4k" && this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
 
     this.hudEmitAcc += dt;
     if (this.hudEmitAcc >= 0.08) {
@@ -1387,6 +1523,24 @@ export class GameEngine {
 
   private updateAtmosphere(dt: number) {
     this.timeOfDay = (this.timeOfDay + dt * 0.06) % 24;
+
+    if (this.sceneLocation === "apartment") {
+      // Crystal clear indoor lighting: disable outdoor fog and ceiling-shadowing sunLight
+      this.scene.fog = null;
+      (this.scene.background as THREE.Color).set("#0f172a");
+      this.sunLight.intensity = 0;
+      this.ambientLight.intensity = 0.56;
+      this.hemiLight.intensity = 0.55;
+      this.scene.environmentIntensity = 0.9;
+      if (this.skyDome) this.skyDome.visible = false;
+      if (this.sunOrb) this.sunOrb.visible = false;
+      return;
+    }
+
+    this.scene.fog = this.outdoorFog;
+    if (this.skyDome) this.skyDome.visible = true;
+    if (this.sunOrb) this.sunOrb.visible = true;
+
     const isNight = this.timeOfDay >= 19.5 || this.timeOfDay < 5.5;
     const isSunset =
       (this.timeOfDay >= 17.5 && this.timeOfDay < 19.5) ||
@@ -1394,11 +1548,24 @@ export class GameEngine {
 
     const skyColor = isNight ? "#070b19" : isSunset ? "#fb923c" : "#7dd3fc";
     (this.scene.background as THREE.Color).lerp(new THREE.Color(skyColor), 0.05);
-    (this.scene.fog as THREE.FogExp2).color.copy(this.scene.background as THREE.Color);
+    this.outdoorFog.color.copy(this.scene.background as THREE.Color);
 
-    this.sunLight.intensity = isNight ? 0.35 : isSunset ? 1.2 : 1.85;
-    this.ambientLight.intensity = isNight ? 0.35 : 0.48;
-    this.hemiLight.intensity = isNight ? 0.32 : 0.68;
+    this.sunLight.intensity = isNight ? 0.38 : isSunset ? 1.3 : 1.95;
+    this.ambientLight.intensity = isNight ? 0.34 : 0.44;
+    this.hemiLight.intensity = isNight ? 0.34 : 0.74;
+    this.scene.environmentIntensity = isNight ? 0.42 : isSunset ? 0.65 : 0.78;
+
+    if (this.skyDome) {
+      const domeMat = this.skyDome.material as THREE.MeshBasicMaterial;
+      domeMat.color.set(isNight ? "#1e293b" : isSunset ? "#fdba74" : "#ffffff");
+    }
+    if (this.sunOrb) {
+      const orbMat = this.sunOrb.material as THREE.MeshBasicMaterial;
+      orbMat.color.set(isNight ? "#e2e8f0" : isSunset ? "#f97316" : "#fef9c3");
+    }
+    if (this.streetLampMat) {
+      this.streetLampMat.emissiveIntensity = isNight ? 2.4 : isSunset ? 1.6 : 0.35;
+    }
 
     const targetTex = isNight ? this.textures.skyscraperNight : this.textures.skyscraper;
     this.skyscraperMaterials.forEach((mat) => {
@@ -1693,35 +1860,73 @@ export class GameEngine {
   }
 
   private updateCamera() {
-    const focus =
-      this.sceneLocation === "apartment"
-        ? new THREE.Vector3(this.interiorPos.x, 2.2, this.interiorPos.z)
-        : this.inVehicle
-          ? new THREE.Vector3(this.playerCarPos.x, 1.8, this.playerCarPos.z)
-          : new THREE.Vector3(this.playerPos.x, 2.2, this.playerPos.z);
+    const isInside = this.sceneLocation === "apartment";
+    const focus = isInside
+      ? new THREE.Vector3(this.interiorPos.x, 1.85, this.interiorPos.z)
+      : this.inVehicle
+        ? new THREE.Vector3(this.playerCarPos.x, 1.8, this.playerCarPos.z)
+        : new THREE.Vector3(this.playerPos.x, 2.1, this.playerPos.z);
 
-    const dist =
-      this.sceneLocation === "apartment"
-        ? Math.min(10, this.camDist)
-        : this.inVehicle
-          ? Math.max(11, this.camDist + 3)
-          : this.camDist;
+    const dist = isInside
+      ? Math.min(5.6, Math.max(3.2, this.camDist * 0.4))
+      : this.inVehicle
+        ? Math.max(11, this.camDist + 3)
+        : this.camDist;
 
-    const targetYaw = this.inVehicle && !this.isDraggingCam
-      ? this.playerCarYaw + Math.PI + this.camYaw * 0.25
-      : this.camYaw;
+    const pitch = isInside
+      ? Math.max(0.12, Math.min(0.48, this.camPitch))
+      : this.camPitch;
 
-    const cx = focus.x + Math.sin(targetYaw) * Math.cos(this.camPitch) * dist;
-    const cy = focus.y + Math.sin(this.camPitch) * dist + 1.2;
-    const cz = focus.z + Math.cos(targetYaw) * Math.cos(this.camPitch) * dist;
+    const targetYaw =
+      !isInside && this.inVehicle && !this.isDraggingCam
+        ? this.playerCarYaw + Math.PI + this.camYaw * 0.25
+        : this.camYaw;
 
-    this.camera.position.lerp(new THREE.Vector3(cx, cy, cz), 0.18);
+    const desired = new THREE.Vector3(
+      focus.x + Math.sin(targetYaw) * Math.cos(pitch) * dist,
+      focus.y + Math.sin(pitch) * dist + (isInside ? 0.7 : 1.2),
+      focus.z + Math.cos(targetYaw) * Math.cos(pitch) * dist,
+    );
+
+    if (isInside) {
+      // Keep camera strictly inside apartment bounds so walls/ceiling never clip view
+      const minX = INTERIOR_ORIGIN.x - 11.1;
+      const maxX = INTERIOR_ORIGIN.x + 11.1;
+      const minY = 1.0;
+      const maxY = 6.5;
+      const minZ = INTERIOR_ORIGIN.z - 9.1;
+      const maxZ = INTERIOR_ORIGIN.z + 9.1;
+      const dx = desired.x - focus.x;
+      const dy = desired.y - focus.y;
+      const dz = desired.z - focus.z;
+      let t = 1;
+      if (dx > 0.001) t = Math.min(t, (maxX - focus.x) / dx);
+      else if (dx < -0.001) t = Math.min(t, (minX - focus.x) / dx);
+      if (dy > 0.001) t = Math.min(t, (maxY - focus.y) / dy);
+      else if (dy < -0.001) t = Math.min(t, (minY - focus.y) / dy);
+      if (dz > 0.001) t = Math.min(t, (maxZ - focus.z) / dz);
+      else if (dz < -0.001) t = Math.min(t, (minZ - focus.z) / dz);
+      t = Math.max(0.25, Math.min(1, t * 0.94));
+      desired.set(focus.x + dx * t, focus.y + dy * t, focus.z + dz * t);
+    }
+
+    if (this.camera.position.distanceTo(desired) > 120) {
+      this.camera.position.copy(desired);
+    } else {
+      this.camera.position.lerp(desired, 0.22);
+    }
     this.camera.lookAt(focus);
 
-    // Keep sun shadow frustum centered near player outside
-    if (this.sceneLocation === "outside") {
+    // Keep sun shadow frustum & sky dome centered near player outside
+    if (!isInside) {
       this.sunLight.position.set(focus.x + 120, 200, focus.z + 100);
       this.sunLight.target.position.copy(focus);
+      if (this.skyDome) {
+        this.skyDome.position.set(focus.x, 0, focus.z);
+      }
+      if (this.sunOrb) {
+        this.sunOrb.position.set(focus.x + 420, 560, focus.z - 320);
+      }
     }
   }
 
@@ -1788,6 +1993,8 @@ export class GameEngine {
     window.removeEventListener("pointermove", this.handlePointerMove);
     window.removeEventListener("pointerup", this.handlePointerUp);
     gameAudio.updateEngine(0, false);
+    this.composer?.dispose();
+    this.envRenderTarget?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);
